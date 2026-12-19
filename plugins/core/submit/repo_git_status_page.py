@@ -154,6 +154,7 @@ class RepoGitStatusPage(QWidget):
         self._stage_worker: GitStreamWorker | None = None
         self._unstage_worker: GitStreamWorker | None = None
         self._revert_worker: GitStreamWorker | None = None
+        self._repair_worker: GitStreamWorker | None = None
         self._diagnostics_worker: GitStreamWorker | None = None
         self._commit_log_worker: CommitLogWorker | None = None
         self._commit_log_entries: dict[str, list[CommitHistoryEntry]] = {"local": [], "new": []}
@@ -240,6 +241,8 @@ class RepoGitStatusPage(QWidget):
         find = self._ui.findChild
         self.sync_button: QPushButton = find(QPushButton, "pushButton_sync")
         self.refresh_button: QPushButton = find(QPushButton, "pushButton_refresh_status")
+        self.repair_button: QPushButton = find(QPushButton, "pushButton_repair")
+        self.repair_button.setVisible(False)
         self.plain_text_git_log: QPlainTextEdit = find(QPlainTextEdit, "plainTextEdit_git_log")
         self.plain_text_git_log.setMaximumBlockCount(5000)
 
@@ -315,6 +318,7 @@ class RepoGitStatusPage(QWidget):
 
         self.sync_button.clicked.connect(self.start_sync)
         self.refresh_button.clicked.connect(self.refresh_status)
+        self.repair_button.clicked.connect(self._on_repair_clicked)
         self.stage_button.clicked.connect(self._on_stage_clicked)
         self.revert_button.clicked.connect(self._on_revert_clicked)
         self.submit_all_staged_button.clicked.connect(self._on_submit_all_staged_clicked)
@@ -343,6 +347,7 @@ class RepoGitStatusPage(QWidget):
         self._project = project
         self._repo = repo
         self._workspace_root = workspace_root
+        self.repair_button.setVisible(False)
         if repo is None:
             self._freshness_timer.stop()
             self._set_notification_state("loading")
@@ -451,12 +456,76 @@ class RepoGitStatusPage(QWidget):
 
     def _on_status_ready(self, status: RepoStatus) -> None:
         self._last_status = status
+        self.repair_button.setVisible(False)
         self._populate_file_table(self.modified_model, status.unstaged_changes)
         self._populate_file_table(self.staged_model, status.staged_changes)
         self._update_notification()
 
     def _on_status_failed(self, message: str) -> None:
         self._append_log(f"--- Failed to read status: {message} ---")
+        if self.git_service.is_index_corrupt_error(message):
+            self._last_status = None
+            self.modified_model.removeRows(0, self.modified_model.rowCount())
+            self.staged_model.removeRows(0, self.staged_model.rowCount())
+            self.repair_button.setVisible(True)
+            self._append_log("--- This repo's git index is corrupt. Click 'Repair Repo' to fix it. ---")
+
+    def _on_repair_clicked(self) -> None:
+        if self._repo is None or self._workspace_root is None:
+            return
+        dest_path = self._dest_path()
+        confirmed = confirm_action(
+            self,
+            "Repair Repo",
+            f"Rebuild the git index of '{self._repo.name}'?\n\n"
+            "Your files are not modified, but anything you had staged will need to be staged again.",
+        )
+        if not confirmed:
+            return
+        writers = (
+            self._git_worker,
+            self._stream_worker,
+            self._stage_worker,
+            self._unstage_worker,
+            self._revert_worker,
+            self._repair_worker,
+        )
+        if any(worker is not None and worker.isRunning() for worker in writers):
+            QMessageBox.information(self, "Repair Repo", "Another git operation is still running. Try again shortly.")
+            return
+        self._set_repair_running(True)
+        self._append_log("--- Repairing git index ---")
+        self._repair_worker = GitStreamWorker(lambda on_output: self.git_service.repair_index(dest_path))
+        self._repair_worker.finished_ok.connect(self._on_repair_finished)
+        self._repair_worker.failed.connect(self._on_repair_failed)
+        self._repair_worker.start()
+
+    def _set_repair_running(self, running: bool) -> None:
+        for button in (
+            self.repair_button,
+            self.sync_button,
+            self.stage_button,
+            self.revert_button,
+            self.submit_all_staged_button,
+        ):
+            button.setEnabled(not running)
+        if running:
+            self._busy_begin("Repairing...")
+        else:
+            self._busy_end()
+
+    def _on_repair_finished(self, backup_path: Path | None) -> None:
+        self._set_repair_running(False)
+        if backup_path is None:
+            self._append_log("--- Git index is already readable, nothing to repair ---")
+        else:
+            self._append_log(f"--- Repair done (corrupt index kept at {backup_path}) ---")
+        self.refresh_status()
+
+    def _on_repair_failed(self, message: str) -> None:
+        self._set_repair_running(False)
+        self._append_log(f"--- Repair failed: {message} ---")
+        QMessageBox.warning(self, "Repair Failed", message)
 
     def _populate_file_table(self, model: QStandardItemModel, changes: list[FileChange]) -> None:
         model.removeRows(0, model.rowCount())

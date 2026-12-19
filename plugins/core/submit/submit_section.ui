@@ -54,6 +54,29 @@
            </widget>
           </item>
           <item>
+           <widget class="QPushButton" name="pushButton_repair">
+            <property name="minimumSize">
+             <size>
+              <width>100</width>
+              <height>40</height>
+             </size>
+            </property>
+            <property name="font">
+             <font>
+              <pointsize>12</pointsize>
+              <weight>75</weight>
+              <bold>true</bold>
+             </font>
+            </property>
+            <property name="toolTip">
+             <string>This repo's git index is corrupt, so changed files can't be listed. Click to rebuild it. Your files are not modified.</string>
+            </property>
+            <property name="text">
+             <string>Repair Repo</string>
+            </property>
+           </widget>
+          </item>
+          <item>
            <spacer name="horizontalSpacer_6">
             <property name="orientation">
              <enum>Qt::Horizontal</enum>

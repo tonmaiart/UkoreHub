@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -369,6 +370,61 @@ class GitService:
 
     def has_unresolved_merge(self, repo_path: Path) -> bool:
         return (Path(repo_path) / ".git" / "MERGE_HEAD").exists()
+
+    _INDEX_CORRUPT_MARKERS = (
+        "index file corrupt",
+        "bad index file",
+        "index file smaller than expected",
+    )
+
+    @classmethod
+    def is_index_corrupt_error(cls, message: str) -> bool:
+        return any(marker in message for marker in cls._INDEX_CORRUPT_MARKERS)
+
+    def repair_index(self, repo_path: Path) -> Path | None:
+        """Rebuilds a corrupt .git/index from HEAD without touching the
+        working tree; only the staged/unstaged split is lost. Returns the
+        corrupt index's backup path, or None if the index was readable after
+        all and nothing was changed."""
+        repo_path = Path(repo_path)
+        # A broken .git can resolve to a parent repo — see is_repo_root.
+        if not self.is_repo_root(repo_path):
+            raise GitOperationError(f"'{repo_path}' is not a valid git repository, so it can't be repaired here.")
+        try:
+            # Loads the index but matches nothing, so it's cheap on big repos.
+            self._run_capture(["ls-files", "--", ".git"], cwd=repo_path)
+            return None
+        except GitOperationError as exc:
+            if not self.is_index_corrupt_error(str(exc)):
+                raise
+        git_dir = repo_path / ".git"
+        # Merge stages live only in the index: rebuilding it mid-merge would
+        # let the merge commit silently drop the other side's changes.
+        if self.has_unresolved_merge(repo_path):
+            raise GitOperationError(
+                "This repo is in the middle of a merge, so it can't be repaired automatically. "
+                "Back up your files and contact your admin."
+            )
+        lock_path = git_dir / "index.lock"
+        if lock_path.exists():
+            raise GitOperationError(
+                "Another git process may be using this repo. Close other git programs and try again. "
+                f"If nothing else is running, delete this leftover file first:\n{lock_path}"
+            )
+        index_path = git_dir / "index"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        rebuilt_path = git_dir / f"index.repair-{stamp}"
+        backup_path = git_dir / f"index.corrupt-{stamp}"
+        # Built beside the real index and swapped in atomically, so a failure
+        # never leaves the repo without one (git would read that as every
+        # file being staged for deletion).
+        try:
+            self._run_capture(["read-tree", "HEAD"], cwd=repo_path, extra_env={"GIT_INDEX_FILE": str(rebuilt_path)})
+            shutil.copy2(index_path, backup_path)
+            os.replace(rebuilt_path, index_path)
+        finally:
+            rebuilt_path.unlink(missing_ok=True)
+        return backup_path
 
     _CONFLICT_CODES = {"UU", "AA", "DD", "AU", "UA", "UD", "DU"}
 

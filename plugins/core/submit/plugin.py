@@ -40,6 +40,7 @@ def register(api) -> None:
                 p._stage_worker,
                 p._unstage_worker,
                 p._revert_worker,
+                p._repair_worker,
                 p._diagnostics_worker,
                 p._commit_log_worker,
             ],
