@@ -495,7 +495,10 @@ class RepoGitStatusPage(QWidget):
             return
         self._set_repair_running(True)
         self._append_log("--- Repairing git index ---")
-        self._repair_worker = GitStreamWorker(lambda on_output: self.git_service.repair_index(dest_path))
+        self._repair_worker = GitStreamWorker(
+            lambda on_output: self.git_service.repair_index(dest_path, on_output=on_output)
+        )
+        self._repair_worker.output.connect(self._append_log)
         self._repair_worker.finished_ok.connect(self._on_repair_finished)
         self._repair_worker.failed.connect(self._on_repair_failed)
         self._repair_worker.start()

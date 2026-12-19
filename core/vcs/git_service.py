@@ -381,11 +381,58 @@ class GitService:
     def is_index_corrupt_error(cls, message: str) -> bool:
         return any(marker in message for marker in cls._INDEX_CORRUPT_MARKERS)
 
-    def repair_index(self, repo_path: Path) -> Path | None:
+    _REFLOG_NEW_HASH_RE = re.compile(rb"^[0-9a-f]{40,64} ([0-9a-f]{40,64}) ")
+    _REF_HASH_RE = re.compile(rb"^[0-9a-f]{40,64}\s*$")
+
+    def _find_broken_branch_ref(self, git_dir: Path) -> tuple[str, Path] | None:
+        """(ref name, ref file) when HEAD's branch file exists but holds
+        garbage (e.g. all zeros after a power loss), else None."""
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        if not head.startswith("ref: refs/heads/"):
+            return None
+        ref_name = head.removeprefix("ref: ")
+        ref_path = git_dir / ref_name
+        if not ref_path.is_file() or self._REF_HASH_RE.match(ref_path.read_bytes()):
+            return None
+        return ref_name, ref_path
+
+    def _last_commit_from_reflogs(self, repo_path: Path, ref_name: str) -> str:
+        """Never falls back to origin/<branch>: if that's ahead of the
+        working tree, teammates' newer files would show up as local edits
+        and the next submit would undo their work. For the same reason a
+        damaged log is skipped rather than read up to its last good line."""
+        logs_dir = repo_path / ".git" / "logs"
+        candidates: set[str] = set()
+        for log_path in (logs_dir / "HEAD", logs_dir / ref_name):
+            if not log_path.is_file():
+                continue
+            data = log_path.read_bytes()
+            if b"\0" in data or not data.endswith(b"\n"):
+                continue
+            match = self._REFLOG_NEW_HASH_RE.match(data.splitlines()[-1])
+            if match:
+                candidates.add(match.group(1).decode("ascii"))
+        manual_hint = "Back up the whole repo folder (including .git) and contact your admin."
+        if len(candidates) != 1:
+            raise GitOperationError(
+                f"The branch '{ref_name}' is damaged and its last commit can't be determined safely. {manual_hint}"
+            )
+        commit_hash = candidates.pop()
+        try:
+            # Walks the whole history, so a damaged or missing commit fails here.
+            self._run_capture(["rev-list", "--count", commit_hash], cwd=repo_path)
+        except GitOperationError as exc:
+            raise GitOperationError(
+                f"The branch '{ref_name}' is damaged and so is its commit history. {manual_hint}\n\n{exc}"
+            ) from exc
+        return commit_hash
+
+    def repair_index(self, repo_path: Path, on_output: OutputCallback = None) -> Path | None:
         """Rebuilds a corrupt .git/index from HEAD without touching the
-        working tree; only the staged/unstaged split is lost. Returns the
-        corrupt index's backup path, or None if the index was readable after
-        all and nothing was changed."""
+        working tree; only the staged/unstaged split is lost. If HEAD's
+        branch ref is corrupt too, it's first restored from the local reflog.
+        Returns the corrupt index's backup path, or None if the index was
+        readable after all and nothing was changed."""
         repo_path = Path(repo_path)
         # A broken .git can resolve to a parent repo — see is_repo_root.
         if not self.is_repo_root(repo_path):
@@ -415,11 +462,32 @@ class GitService:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         rebuilt_path = git_dir / f"index.repair-{stamp}"
         backup_path = git_dir / f"index.corrupt-{stamp}"
+        broken_ref = self._find_broken_branch_ref(git_dir)
+        commit = "HEAD"
+        if broken_ref is not None:
+            ref_name, ref_path = broken_ref
+            ref_lock_path = git_dir / f"{ref_name}.lock"
+            if ref_lock_path.exists():
+                raise GitOperationError(
+                    "Another git process may be using this repo. Close other git programs and try again. "
+                    f"If nothing else is running, delete this leftover file first:\n{ref_lock_path}"
+                )
+            commit = self._last_commit_from_reflogs(repo_path, ref_name)
         # Built beside the real index and swapped in atomically, so a failure
         # never leaves the repo without one (git would read that as every
         # file being staged for deletion).
         try:
-            self._run_capture(["read-tree", "HEAD"], cwd=repo_path, extra_env={"GIT_INDEX_FILE": str(rebuilt_path)})
+            self._run_capture(["read-tree", commit], cwd=repo_path, extra_env={"GIT_INDEX_FILE": str(rebuilt_path)})
+            if broken_ref is not None:
+                # `git update-ref` refuses to overwrite a broken ref, so the
+                # file is replaced directly.
+                ref_backup_path = git_dir / f"ref.corrupt-{stamp}"
+                new_ref_path = git_dir / f"ref.repair-{stamp}"
+                shutil.copy2(ref_path, ref_backup_path)
+                new_ref_path.write_bytes(f"{commit}\n".encode("ascii"))
+                os.replace(new_ref_path, ref_path)
+                if on_output:
+                    on_output(f"Restored '{ref_name}' to its last local commit {commit[:10]}")
             shutil.copy2(index_path, backup_path)
             os.replace(rebuilt_path, index_path)
         finally:
