@@ -532,6 +532,11 @@ class ExternalPluginUpdaterPage(QWidget):
         if not self.git_service.is_repo_root(local_path):
             QMessageBox.warning(self, "Bulk Push", _BROKEN_GIT_DETAIL)
             return
+        # Checked again here because the row's status can be older than the
+        # merge, and staging everything would mark each conflict as resolved.
+        if self.git_service.has_unresolved_merge(local_path):
+            QMessageBox.warning(self, "Bulk Push", "Merge conflict — resolve it in the clone (Open Directory) first.")
+            return
 
         try:
             untracked, modified, staged = self.git_service.get_working_tree_status(local_path)

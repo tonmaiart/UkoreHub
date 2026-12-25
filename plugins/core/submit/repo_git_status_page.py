@@ -952,6 +952,8 @@ class RepoGitStatusPage(QWidget):
                 self._on_sync_finished("merged")
             else:
                 self._mark_sync_error()
+                self.refresh_status()
+                self.sync_failed.emit("Merge not finished")
             return
         self._mark_sync_error()
         self._append_log(f"--- Failed: {message} ---")
@@ -984,6 +986,20 @@ class RepoGitStatusPage(QWidget):
     def _on_submit_all_staged_clicked(self) -> None:
         if self._repo is None:
             return
+        if self._git_worker is not None and self._git_worker.isRunning():
+            # Sync's own pull is a merge in progress until git finishes it.
+            QMessageBox.information(self, "Submit", "Sync is still running. Try again when it's done.")
+            return
+        dest_path = self._dest_path()
+        # An unfinished merge is never an ordinary commit: whatever happens to
+        # be staged would become the merge, and the rest of the teammates'
+        # changes would be undone for everyone.
+        if self.git_service.has_unresolved_merge(dest_path):
+            if self._resolve_merge_conflict(dest_path):
+                self._start_pull_step()
+            else:
+                self.refresh_status()
+            return
         # Nothing staged doesn't mean nothing to do — a previous push can
         # have failed (e.g. an auth hiccup) after the commit already
         # succeeded locally, leaving commits sitting ahead of origin with no
@@ -998,7 +1014,6 @@ class RepoGitStatusPage(QWidget):
             message = dialog.message()
             amend = dialog.amend()
 
-            dest_path = self._dest_path()
             self._ensure_git_identity(dest_path)
             try:
                 self.git_service.commit(dest_path, message, amend=amend)
@@ -1039,40 +1054,79 @@ class RepoGitStatusPage(QWidget):
             return
         if not self._resolve_merge_conflict(dest_path):
             self._set_workflow_running(False)
+            self.refresh_status()
             return
         self._start_push_step()
 
     def _resolve_merge_conflict(self, dest_path: Path) -> bool:
-        """Shows ConflictResolutionDialog and applies the user's per-file
-        choices — shared by the Submit workflow's pull step and Sync's own
-        pull (open_or_sync), since either can leave a real merge conflict
-        (MERGE_HEAD present) behind. Returns True if the merge was
-        completed, False if the user cancelled or resolution itself failed
-        (both cases already logged/warned here, caller just needs to know
-        whether to continue)."""
-        self._append_log("--- Merge conflict detected ---")
-        conflicted = self.git_service.get_conflicted_files(dest_path)
-        dialog = ConflictResolutionDialog(
-            self,
-            git_service=self.git_service,
-            repo_path=dest_path,
-            github_token=self.git_service.get_github_token(),
-            my_username=self.local_config_store.github_username,
-            conflicted_files=conflicted,
-        )
-        if not dialog.exec():
-            self._append_log("--- Conflicts left unresolved — resolve and try again ---")
+        """Finishes the merge in progress: asks about each undecided file
+        (ConflictResolutionDialog), then commits it with every incoming change
+        in it. Shared by both pulls that can leave a conflict behind (Submit's
+        and Sync's) and by Submit itself when an earlier merge was left
+        unfinished. Returns True if the merge was completed. If not, it was
+        either left as it is or, if the user chose to, cancelled."""
+        self._append_log("--- Unfinished merge detected ---")
+        try:
+            conflicted = self.git_service.get_conflicted_files(dest_path)
+        except GitOperationError as exc:
+            QMessageBox.warning(self, "Merge Not Finished", str(exc))
             return False
-        resolutions = dialog.resolutions()
+        resolutions: dict[str, str] = {}
+        if conflicted:
+            dialog = ConflictResolutionDialog(
+                self,
+                git_service=self.git_service,
+                repo_path=dest_path,
+                github_token=self.git_service.get_github_token(),
+                my_username=self.local_config_store.github_username,
+                conflicted_files=conflicted,
+            )
+            accepted = bool(dialog.exec())
+            resolutions = dialog.resolutions() if accepted else {}
+        else:
+            accepted = confirm_action(
+                self,
+                "Finish Merge",
+                "A merge with your teammates' changes was started but not finished, and it has no conflicts left.\n\n"
+                "Finish it now? All of their changes will be included.",
+            )
+        if not accepted:
+            self._offer_merge_abort(dest_path)
+            return False
+        self._ensure_git_identity(dest_path)
         try:
             for file_path, keep in resolutions.items():
                 self.git_service.resolve_conflict_file(dest_path, file_path, keep)
-            self.git_service.complete_merge(dest_path)
+            edited = self.git_service.complete_merge(dest_path)
         except GitOperationError as exc:
             QMessageBox.warning(self, "Conflict Resolution Failed", str(exc))
             return False
         self._append_log("--- Conflicts resolved, merge completed ---")
+        if edited:
+            self._append_log(
+                "--- These files have edits of yours on top of a teammate's version. "
+                "Check them before staging: " + ", ".join(edited) + " ---"
+            )
         return True
+
+    def _offer_merge_abort(self, dest_path: Path) -> None:
+        confirmed = confirm_action(
+            self,
+            "Cancel Merge",
+            "The merge with your teammates' changes isn't finished, and you can't submit until it is.\n\n"
+            "Cancel it and go back to how your files were before the sync? Your own commits are kept, "
+            "and you can sync again later.\n\n"
+            "Choose No to leave it as it is and finish it later with Submit or Sync.",
+        )
+        if not confirmed:
+            self._append_log("--- Merge left unfinished: use Submit or Sync to continue it ---")
+            return
+        try:
+            self.git_service.abort_merge(dest_path)
+        except GitOperationError as exc:
+            QMessageBox.warning(self, "Cancel Merge Failed", str(exc))
+            return
+        self._append_log("--- Merge cancelled, files are back to how they were before the sync ---")
 
     def _start_push_step(self) -> None:
         dest_path = self._dest_path()
